@@ -12,8 +12,8 @@ Struttura:
     es. B0D5P0093 2011-02 / 2015-05 / 2016-01). Una release puo' valere
     per piu' modelli, da qui release_modello. Le release che non stanno
     sotto nessun modello (es. libretti) restano senza legame.
-  - tavole: il disegno esploso; url_disegno e' l'SVG del portale, che
-    richiede login (401 senza): si salva solo l'indirizzo.
+  - tavole: il disegno esploso; url_disegno e' il file SVG statico del
+    portale, pubblico (si apre senza login): si salva solo l'indirizzo.
   - posizioni: numero sul disegno -> codice. Il portale non da' quantita'
     ne' descrizione per posizione: la descrizione sta in ricambi.
   - ricambi: anagrafica completa (Archivi -> Ricerca da tabella), con
@@ -76,7 +76,7 @@ CREATE TABLE IF NOT EXISTS tavole (
   numero       TEXT,                  -- 009
   titolo       TEXT,                  -- Telaio inferiore + timone ...
   ordine       INTEGER,
-  url_disegno  TEXT,                  -- SVG, richiede login
+  url_disegno  TEXT,                  -- SVG statico, pubblico
   n_posizioni  INTEGER,
   scaricata_il TEXT,                  -- NULL = posizioni da scaricare
   bloccata_il  TEXT,                  -- il portale non risponde su questa
@@ -216,7 +216,7 @@ class Db:
         return self.query(sql)
 
     def salva_tavole_release(self, release_id, cartella, tavole, url_disegno):
-        """url_disegno: funzione (cartella, table_id) -> URL dell'SVG.
+        """url_disegno: funzione (cartella, tavola) -> URL dell'SVG.
         Le tavole gia' scaricate non vengono toccate."""
         self._write([
             ("""INSERT INTO tavole (id, release, numero, titolo, ordine, url_disegno)
@@ -225,18 +225,26 @@ class Db:
                   numero=excluded.numero, titolo=excluded.titolo,
                   ordine=excluded.ordine, url_disegno=excluded.url_disegno""",
              [(t["id"], release_id, t["numero"], t["titolo"], t["ordine"],
-               url_disegno(cartella, t["id"])) for t in tavole], True),
+               url_disegno(cartella, t)) for t in tavole], True),
             ("UPDATE release SET cartella=?, tavole_lette_il=? WHERE id=?",
              (cartella, _adesso(), release_id), False),
         ])
 
     def tavole_da_scaricare(self, limite=None):
-        sql = """SELECT t.*, r.cartella FROM tavole t JOIN release r ON r.id=t.release
+        sql = """SELECT t.*, r.cartella, r.descrizione AS rel_descrizione,
+                        r.codice_doc AS rel_doc, r.data AS rel_data
+                 FROM tavole t JOIN release r ON r.id=t.release
                  WHERE t.scaricata_il IS NULL AND t.bloccata_il IS NULL
                  ORDER BY t.release, t.ordine"""
         if limite:
             sql += f" LIMIT {int(limite)}"
         return self.query(sql)
+
+    def scaricate_per_release(self):
+        """{release: tavole gia' scaricate} (per le barre per release)."""
+        return {r[0]: r[1] for r in self.query(
+            """SELECT release, COUNT(*) FROM tavole WHERE scaricata_il IS NOT NULL
+               GROUP BY release""")}
 
     def segna_bloccata(self, tavola_id, motivo):
         self._write([("UPDATE tavole SET bloccata_il=?, motivo_blocco=? WHERE id=?",

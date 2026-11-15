@@ -6,8 +6,9 @@ Fasi (ognuna riprende da dove si era fermata):
   1. elenco:     linee -> categorie -> modelli, l'elenco di tutte le release
                  (cataloghi) e il legame release-modello. ~500 richieste.
   2. tavole:     per ogni release, l'elenco delle sue tavole. ~2.000 richieste.
-  3. posizioni:  per ogni tavola, l'SVG del disegno e poi UNA richiesta per
-                 posizione (getPartNumber: e' cosi' che funziona il portale).
+  3. posizioni:  per ogni tavola, l'SVG del disegno (file statico pubblico,
+                 vedi client.svg_statico) e poi UNA richiesta per posizione
+                 (getPartNumber: e' cosi' che funziona il portale).
                  E' la fase lunga: ~50.000 tavole x ~35 posizioni, ~5 s
                  a tavola per sessione.
   4. anagrafica: tutti i codici (descrizione, sostituto, peso, URL foto),
@@ -27,10 +28,15 @@ lavoratore per sessione, ognuno con le sue tavole. Il portale esegue una
 richiesta alla volta PER SESSIONE (session lock di classic ASP), quindi il
 parallelismo vero viene solo da sessioni diverse. Ogni sessione lascia
 partire al massimo una richiesta ogni --ritardo secondi; in caso di errori
-il ritardo aumenta da solo.
+il ritardo aumenta da solo. I disegni invece (file statici, fuori dalla
+sessione) li scarica in anticipo un gruppo a parte di --svg-paralleli
+connessioni (default 6), cosi' le sessioni fanno solo getPartNumber.
 
-Tavole bloccanti: per alcune tavole il portale non risponde mai (es.
-161501: muta anche dopo 10 min). La richiesta resta attiva sul server anche
+Tavole bloccanti: con act=load, per alcune tavole il portale non rispondeva
+mai (es. 161501: muta anche dopo 10 min). Erano SVG da 20-40 MB su cui
+l'ASP si pianta; dal 2026-11-15 i disegni si prendono dal file statico e il
+problema sparisce. La protezione sotto resta per le getPartNumber (e per il
+ripiego su act=load se un file statico manca). La richiesta resta attiva sul server anche
 se chiudiamo la connessione, tiene bloccata la sessione e occupa un
 processo del server. Quindi, al primo timeout: la tavola viene segnata come
 bloccante ed esclusa per sempre (--riprova-bloccanti per ritentarle),
@@ -43,6 +49,7 @@ Uso (dalla radice del progetto):
   ./venv/Scripts/python.exe -m fornitori.maschio.scarica_tutto                   # fasi 1-3
   ./venv/Scripts/python.exe -m fornitori.maschio.scarica_tutto --limite 20       # prova: solo 20 tavole
   ./venv/Scripts/python.exe -m fornitori.maschio.scarica_tutto --sessioni 3 --ritardo 0.15
+  ./venv/Scripts/python.exe -m fornitori.maschio.scarica_tutto --svg-paralleli 8
   ./venv/Scripts/python.exe -m fornitori.maschio.scarica_tutto --debug           # log di ogni richiesta
   ./venv/Scripts/python.exe -m fornitori.maschio.scarica_tutto --riprova-bloccanti
   ./venv/Scripts/python.exe -m fornitori.maschio.scarica_tutto --solo-elenco
@@ -62,16 +69,17 @@ import sys
 import threading
 import time
 import traceback
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
-from urllib.parse import urlencode
 
 import requests
 from tqdm import tqdm
 
 import config
 from . import parser
-from .client import (AJAX_ESPLOSI, BASE, MaschioClient, MaschioNonRaggiungibile,
-                     RichiestaAppesa, SessioneScaduta, portale_risponde)
+from .client import (MaschioClient, MaschioNonRaggiungibile, RichiestaAppesa,
+                     SessioneScaduta, portale_risponde, scarica_svg_statico,
+                     sessione_statica, url_svg_statico)
 from .db import Db
 
 log = logging.getLogger("maschio.scarica_tutto")
@@ -94,9 +102,9 @@ class Interrotto(BaseException):
     """Ctrl+C: BaseException, cosi' non viene presa per un errore qualsiasi."""
 
 
-def url_disegno(cartella, table_id):
-    return (BASE + AJAX_ESPLOSI + "?" +
-            urlencode({"act": "load", "dir": cartella, "tableId": table_id}))
+def url_disegno(cartella, tavola):
+    """URL pubblico dell'SVG (file statico, si apre senza login)."""
+    return url_svg_statico(cartella, tavola["numero"])
 
 
 def _con_freno_interrompibile(client, stop):
@@ -200,23 +208,33 @@ def fase_tavole(client, db, stop, limite=None):
 # ----------------------------------------------------------------------
 # Fase 3: posizioni di ogni tavola
 # ----------------------------------------------------------------------
-def _scarica_tavola(client, ex, t):
-    """Una tavola, su UNA sessione: prima il disegno, DA SOLO, poi i codici.
+def _scarica_tavola(client, ex, t, svg_futuro):
+    """Una tavola: il disegno (gia' in download, vedi _Lavoro.anticipa),
+    poi i codici sulla sessione di questo lavoratore.
 
-    Il portale (classic ASP) esegue una richiesta alla volta per sessione:
-    misurato, una getPartNumber in coda dietro a un SVG pesante aspetta
-    ~10 s. Quindi su una sessione i due tipi di richiesta non si mescolano
-    mai. Le getPartNumber invece sono minuscole, e in parallelo (anche se
-    il server le esegue in fila) nascondono la latenza di rete.
-    Il parallelismo vero viene dalle sessioni (--sessioni): un lavoratore
-    per sessione, ognuno con le sue tavole.
+    Il disegno arriva dal file SVG statico: non passa per la sessione ASP,
+    quindi si scarica in anticipo e in parallelo mentre le sessioni fanno
+    solo getPartNumber. Con act=load invece il portale (classic ASP, una
+    richiesta alla volta per sessione) faceva aspettare le getPartNumber
+    dietro l'SVG, e sugli SVG da decine di MB non rispondeva mai (le
+    tavole "bloccanti"). Le getPartNumber sono minuscole, e in parallelo
+    (anche se il server le esegue in fila) nascondono la latenza di rete.
+    Il parallelismo sui codici viene dalle sessioni (--sessioni): un
+    lavoratore per sessione, ognuno con le sue tavole.
 
     L'SVG si legge solo per sapere quali numeri sono cliccabili e poi si
     scarta: nel DB resta solo il suo URL (tavole.url_disegno).
     Restituisce (posizioni, dettagli per il log)."""
     t0 = time.time()
-    svg = client.svg_tavola(t["cartella"], t["id"])
-    t_svg = time.time() - t0
+    svg, t_svg = svg_futuro.result()
+    if svg is None:
+        # file statico assente: ripiego su act=load, sulla nostra sessione
+        log.warning("tavola %s: SVG statico assente (%s), ripiego su act=load",
+                    t["id"], url_svg_statico(t["cartella"], t["numero"]))
+        t1 = time.time()
+        svg = client.svg_tavola(t["cartella"], t["id"])
+        t_svg = time.time() - t1
+    attesa_svg = time.time() - t0
     posizioni = parser.posizioni_svg(svg)
     futuri = [ex.submit(client.codice_posizione, p[0], p[1], p[2]) for p in posizioni]
     try:
@@ -228,19 +246,33 @@ def _scarica_tavola(client, ex, t):
         raise
     pos = [(riga, etichetta, codice)
            for (_, _, riga, etichetta), codice in zip(posizioni, codici)]
-    return pos, dict(kb=len(svg) // 1000, t_svg=t_svg,
-                     t_codici=time.time() - t0 - t_svg)
+    return pos, dict(kb=len(svg) // 1000, t_svg=t_svg, attesa_svg=attesa_svg,
+                     t_codici=time.time() - t0 - attesa_svg)
 
 
 class _Lavoro:
     """Stato condiviso dai lavoratori della fase 3 (uno per sessione)."""
 
-    def __init__(self, db, da_fare, stop, barra, clients, max_bloccate):
+    def __init__(self, db, da_fare, stop, barra, clients, max_bloccate,
+                 svg_paralleli):
         self.db, self.stop, self.barra, self.clients = db, stop, barra, clients
         self.max_bloccate = max_bloccate
-        self.coda = queue.SimpleQueue()
-        for t in da_fare:
-            self.coda.put(t)
+        self.da_fare = da_fare
+        # coda (tavola, download SVG gia' avviato): limitata, cosi' in memoria
+        # restano solo i disegni delle prossime tavole, non di tutte
+        self.coda = queue.Queue(maxsize=2 * svg_paralleli)
+        self.svg_pool = ThreadPoolExecutor(svg_paralleli, thread_name_prefix="svg")
+        self.sess_svg = sessione_statica(pool=svg_paralleli + 2)
+        self.fine = threading.Event()   # lavoratori usciti: basta anticipare
+        # barre per release (come le barre per modello di SDF): una per ogni
+        # release con tavole in lavorazione. Le tavole vanno in ordine di
+        # release, quindi le release aperte insieme sono al massimo una per
+        # sessione: tante righe quante le sessioni, sotto la barra generale.
+        self.rel_da_fare = Counter(t["release"] for t in da_fare)
+        self.rel_gia = db.scaricate_per_release()
+        self.rel_elaborate = Counter()
+        self.rel_barre = {}
+        self.posti = list(range(len(clients), 0, -1))
         self.lk = threading.Lock()
         self.lk_freno = threading.Lock()
         self.via_libera = threading.Event()
@@ -276,15 +308,17 @@ class _Lavoro:
         if not pos:
             log.info("tavola %s (release %s): nessuna posizione", t["id"], t["release"])
         self.db.salva_posizioni(t["id"], pos)
+        self.fine_tavola(t, True)
         with self.lk:
             self.errori_di_fila = 0
             self.posizioni += len(pos)
             self.ultimo_progresso = time.time()
             self.aggiorna_barra()
             self.barra.update(1)
-        log.info("%s tavola %s (release %s): svg %d KB in %.1fs, %d posizioni, "
-                 "codici in %.1fs, totale %.1fs", nome, t["id"], t["release"],
-                 d["kb"], d["t_svg"], len(pos), d["t_codici"], durata)
+        log.info("%s tavola %s (release %s): svg %d KB in %.1fs (atteso %.1fs), "
+                 "%d posizioni, codici in %.1fs, totale %.1fs", nome, t["id"],
+                 t["release"], d["kb"], d["t_svg"], d["attesa_svg"], len(pos),
+                 d["t_codici"], durata)
 
     def errore(self, nome, client, t, e):
         with self.lk:
@@ -292,6 +326,7 @@ class _Lavoro:
             self.errori_di_fila += 1
             di_fila = self.errori_di_fila
             self.aggiorna_barra()
+        self.fine_tavola(t, False)
         prima = client.delay
         client.delay = min(RITARDO_MASSIMO, max(client.delay, 0.05) * 1.5)
         log.warning("%s tavola %s (release %s): %s: %s -> ritardo %.2fs", nome,
@@ -313,6 +348,7 @@ class _Lavoro:
             n = self.bloccate
             self.aggiorna_barra()
         self.db.segna_bloccata(t["id"], f"{type(e).__name__}: {e}"[:300])
+        self.fine_tavola(t, False)
         log.warning("%s tavola %s (release %s, %s) BLOCCANTE (%d/%d): %s", nome,
                     t["id"], t["release"], t["cartella"], n, self.max_bloccate, e)
         tqdm.write(f"! {nome} tavola {t['id']}: il portale non risponde. Segnata come "
@@ -350,18 +386,109 @@ class _Lavoro:
             self.lk_freno.release()
 
     # ------------------------------------------------------------------
+    def _svg(self, t):
+        """(testo SVG o None se il file statico manca, secondi impiegati)."""
+        if self.stop.is_set() or self.fine.is_set():
+            raise Interrotto()
+        t0 = time.time()
+        svg = scarica_svg_statico(self.sess_svg, t["cartella"], t["numero"])
+        return svg, time.time() - t0
+
+    def _metti(self, elemento):
+        """put sulla coda che si arrende se arriva Ctrl+C."""
+        while not (self.stop.is_set() or self.fine.is_set()):
+            try:
+                self.coda.put(elemento, timeout=0.5)
+                return True
+            except queue.Full:
+                pass
+        return False
+
+    def anticipa(self, n_lavoratori):
+        """Thread a parte: avvia i download degli SVG in ordine e li mette in
+        coda con la loro tavola. La coda e' limitata, quindi i download
+        restano poche tavole avanti ai lavoratori. Alla fine un None per
+        lavoratore: niente piu' tavole."""
+        try:
+            for t in self.da_fare:
+                if not self._metti((t, self.svg_pool.submit(self._svg, t))):
+                    return
+            for _ in range(n_lavoratori):
+                if not self._metti(None):
+                    return
+        except Exception as e:  # noqa: BLE001
+            log.exception("anticipo SVG: errore imprevisto")
+            self.ferma(f"anticipo SVG: errore imprevisto {type(e).__name__}: {e}")
+
+    def prossima(self):
+        """Prossima (tavola, futuro SVG); None quando sono finite."""
+        while True:
+            if self.stop.is_set():
+                raise Interrotto()
+            try:
+                return self.coda.get(timeout=0.5)
+            except queue.Empty:
+                pass
+
+    def inizio_tavola(self, t):
+        """Un lavoratore prende una tavola: apre la barra della sua release
+        se non c'e' ancora, e mostra la tavola in corso."""
+        rel = t["release"]
+        with self.lk:
+            barra = self.rel_barre.get(rel)
+            if barra is None:
+                posto = self.posti.pop() if self.posti else len(self.clients) + len(self.rel_barre)
+                gia = self.rel_gia.get(rel, 0)
+                nome = (t["rel_descrizione"] or "").strip() or "release"
+                barra = tqdm(total=gia + self.rel_da_fare[rel], initial=gia, position=posto,
+                             leave=False, dynamic_ncols=True,
+                             desc=f"  {nome[:30]:30} {t['rel_doc'] or ''} {t['rel_data'] or ''}",
+                             bar_format="{desc} {bar} {n_fmt}/{total_fmt} tavole{postfix}")
+                barra.posto = posto
+                self.rel_barre[rel] = barra
+            barra.set_postfix_str(f"{t['numero']} {(t['titolo'] or '')[:25]}")
+
+    def fine_tavola(self, t, ok):
+        """Tavola finita (ok) o saltata (errore, bloccante): quando tutte le
+        tavole della release in questo lancio sono passate, la barra si chiude."""
+        rel = t["release"]
+        with self.lk:
+            barra = self.rel_barre.get(rel)
+            if barra is None:
+                return
+            if ok:
+                barra.update(1)
+            self.rel_elaborate[rel] += 1
+            if self.rel_elaborate[rel] >= self.rel_da_fare[rel]:
+                barra.close()
+                del self.rel_barre[rel]
+                self.posti.append(barra.posto)
+
+    def chiudi_barre(self):
+        with self.lk:
+            for barra in self.rel_barre.values():
+                barra.close()
+            self.rel_barre.clear()
+
+    def chiudi(self):
+        self.fine.set()
+        self.svg_pool.shutdown(wait=False, cancel_futures=True)
+        self.sess_svg.close()
+
+    # ------------------------------------------------------------------
     def lavoratore(self, nome, client, paralleli):
         try:
             with ThreadPoolExecutor(paralleli, thread_name_prefix=f"{nome}-codici") as ex:
                 while not self.stop.is_set():
                     self.attendi_via_libera()
-                    try:
-                        t = self.coda.get_nowait()
-                    except queue.Empty:
+                    elemento = self.prossima()
+                    if elemento is None:
                         return
+                    t, svg_futuro = elemento
+                    self.inizio_tavola(t)
                     t0 = time.time()
                     try:
-                        pos, d = _scarica_tavola(client, ex, t)
+                        pos, d = _scarica_tavola(client, ex, t, svg_futuro)
                     except RichiestaAppesa as e:
                         self.appesa(nome, client, t, e)
                         continue
@@ -401,7 +528,8 @@ def _scrivi_stack_thread(motivo):
     log.warning("\n".join(righe))
 
 
-def fase_posizioni(client, db, stop, paralleli, sessioni, max_bloccate, limite=None):
+def fase_posizioni(client, db, stop, paralleli, sessioni, max_bloccate,
+                   svg_paralleli, limite=None):
     da_fare = db.tavole_da_scaricare(limite)
     if not da_fare:
         tqdm.write("Posizioni: nessuna tavola da scaricare")
@@ -413,7 +541,8 @@ def fase_posizioni(client, db, stop, paralleli, sessioni, max_bloccate, limite=N
     gia = 0 if limite else s["tavole_scaricate"]
     sessioni = max(1, min(sessioni, len(da_fare)))
     tqdm.write(f"Posizioni: {len(da_fare)} tavole da scaricare, {sessioni} sessioni, "
-               f"codici {paralleli} in parallelo per sessione, ritardo {client.delay}s "
+               f"codici {paralleli} in parallelo per sessione, "
+               f"disegni {svg_paralleli} in parallelo, ritardo {client.delay}s "
                f"per sessione, al massimo {max_bloccate} tavole bloccanti"
                + (f" (gia' escluse: {s['tavole_bloccate']})" if s["tavole_bloccate"] else ""))
 
@@ -426,12 +555,14 @@ def fase_posizioni(client, db, stop, paralleli, sessioni, max_bloccate, limite=N
             c = MaschioClient(delay=client.delay, pool=paralleli + 4)
             _con_freno_interrompibile(c, stop)
             clients.append(c)
-        barra = tqdm(total=totale, initial=gia, desc="tavole Maschio", unit="tavole",
+        barra = tqdm(total=totale, initial=gia, desc="tavole Maschio", unit="tavole", position=0,
                      dynamic_ncols=True)
-        lav = _Lavoro(db, da_fare, stop, barra, clients, max_bloccate)
+        lav = _Lavoro(db, da_fare, stop, barra, clients, max_bloccate, svg_paralleli)
         finito = threading.Event()
         threading.Thread(target=lav.sentinella, args=(finito,), name="sentinella",
                          daemon=True).start()
+        threading.Thread(target=lav.anticipa, args=(len(clients),),
+                         name="anticipo-svg", daemon=True).start()
         lavoratori = [threading.Thread(target=lav.lavoratore, name=f"s{i}",
                                        args=(f"s{i}", c, paralleli), daemon=True)
                       for i, c in enumerate(clients, 1)]
@@ -441,6 +572,10 @@ def fase_posizioni(client, db, stop, paralleli, sessioni, max_bloccate, limite=N
             for th in lavoratori:
                 th.join()
         finally:
+            # i lavoratori sono usciti (finito o Ctrl+C): si ferma anche
+            # l'anticipo dei disegni, se ne stava ancora preparando
+            lav.chiudi()
+            lav.chiudi_barre()
             finito.set()
             barra.close()
     finally:
@@ -569,7 +704,7 @@ def _esegui(a, db, stop, esito):
             if not a.solo_elenco:
                 fase_tavole(client, db, stop, a.limite)
                 fase_posizioni(client, db, stop, a.paralleli, a.sessioni,
-                               a.max_bloccate, a.limite)
+                               a.max_bloccate, a.svg_paralleli, a.limite)
     except Interrotto:
         pass
     except BaseException as e:  # noqa: BLE001 - riportato dal thread principale
@@ -589,6 +724,8 @@ def main():
                     help="richieste di codici in parallelo dentro una tavola, per sessione")
     ap.add_argument("--ritardo", type=float, default=0.15,
                     help="pausa minima fra due richieste, per sessione")
+    ap.add_argument("--svg-paralleli", type=int, default=6,
+                    help="disegni (file statici) scaricati in anticipo in parallelo")
     ap.add_argument("--max-bloccate", type=int, default=3,
                     help="tavole bloccanti al massimo per lancio, poi ci si ferma")
     ap.add_argument("--riprova-bloccanti", action="store_true",

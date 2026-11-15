@@ -16,6 +16,13 @@ Endpoint usati (Archivi -> Elenco Ricambi):
                table   -> HTML, elenco release (cataloghi) paginato
                load    -> SVG della tavola (richiede login: 401 senza)
                getPartNumber -> testo nudo: il codice in quella posizione
+  - disegni statici: /storage/spare-parts/tables/<cartella>/<doc>-<numero>.svg
+               lo STESSO file che act=load legge dal disco e rimanda, ma
+               servito direttamente da IIS: pubblico (niente login), niente
+               ASP e quindi niente session lock. Le tavole "bloccanti" (act=load
+               non risponde mai) sono SVG da 20-40 MB su cui l'ASP si pianta:
+               da qui arrivano in ~10 s. Si usa questo; act=load resta solo
+               come ripiego se il file statico non c'e' (404).
   - viewer:    /applications/books/book_parts_expl-view.asp?releaseId=N
                -> elenco tavole della release
   - anagrafica: POST /applications/books/book_parts_info-view.asp (ricerca),
@@ -49,6 +56,7 @@ URL_VERIFICA = BASE + "/applications/books/book_parts_idx.asp"
 AJAX_ESPLOSI = "/applications/books/book_parts_expl-ajax.asp"
 VIEWER = "/applications/books/book_parts_expl-view.asp"
 ANAGRAFICA = "/applications/books/book_parts_info-view.asp"
+SVG_STATICO = BASE + "/storage/spare-parts/tables/{cartella}/{doc}-{numero}.svg"
 
 DELAY = 0.05         # pausa minima fra due richieste (su tutti i thread)
 TIMEOUT = 60
@@ -95,6 +103,51 @@ def portale_risponde(timeout=20):
         return r.status_code == 200
     except requests.RequestException:
         return False
+
+
+def url_svg_statico(cartella, numero):
+    """URL pubblico del disegno: cartella 'B0D5P0081-2009-03' + numero '009'
+    -> .../tables/B0D5P0081-2009-03/B0D5P0081-009.svg (verificato su un
+    campione casuale di tavole: il nome e' sempre <codice_doc>-<numero>)."""
+    # codice documento = prima del primo trattino (nessun codice_doc ne ha;
+    # esistono cartelle anomale tipo "F07013489-2026-02_<guid>")
+    doc = cartella.split("-", 1)[0]
+    return SVG_STATICO.format(cartella=cartella, doc=doc, numero=numero)
+
+
+def sessione_statica(pool=8):
+    """Sessione HTTP SENZA login per i file statici (pubblici)."""
+    s = requests.Session()
+    s.headers.update({"User-Agent": _UA})
+    s.mount("https://", HTTPAdapter(pool_connections=2, pool_maxsize=pool))
+    return s
+
+
+def scarica_svg_statico(sessione, cartella, numero, tentativi=3):
+    """Testo dell'SVG statico; None se il file non c'e' (404). Non passa per
+    la sessione ASP: non la blocca e non ne e' bloccato, e un timeout non
+    lascia niente di appeso sul server, quindi si puo' ritentare.
+    Thread-safe: si puo' chiamare da piu' thread con la stessa sessione."""
+    url = url_svg_statico(cartella, numero)
+    for tentativo in range(tentativi):
+        t0 = time.time()
+        try:
+            r = sessione.get(url, timeout=(15, TIMEOUT_SVG), allow_redirects=False)
+        except requests.RequestException as e:   # timeout, connessione, file troncato
+            log.debug("GET %s tentativo=%d -> %s", url, tentativo, type(e).__name__)
+            if tentativo == tentativi - 1:
+                raise MaschioNonRaggiungibile(f"{type(e).__name__}: {e}") from e
+            time.sleep(2 ** tentativo)
+            continue
+        log.debug("GET %s %d %dms %dKB", url, r.status_code,
+                  (time.time() - t0) * 1000, len(r.content) // 1000)
+        if r.status_code == 404:
+            return None
+        if r.status_code >= 500 and tentativo < tentativi - 1:
+            time.sleep(2 ** tentativo)
+            continue
+        r.raise_for_status()
+        return r.content.decode("utf-8", errors="replace")
 
 
 def _decodifica(r):
@@ -171,6 +224,8 @@ class MaschioClient:
         self._generazione = 0
         self.n_richieste = 0
         self._svg_sem = threading.Semaphore(svg_paralleli)
+        # disegni statici: sessione HTTP a parte, senza login (pubblici)
+        self._statico = sessione_statica()
         self.s = self._nuova_sessione()
         self._login()
 
@@ -206,6 +261,7 @@ class MaschioClient:
     def chiudi(self, timeout=15):
         """Logout a fine lavoro: non lasciare accessi aperti sull'account."""
         self._logout(self.s, timeout)
+        self._statico.close()
 
     # ------------------------------------------------------------------
     def _nuova_sessione(self):
@@ -309,6 +365,16 @@ class MaschioClient:
             return self.richiesta("GET", AJAX_ESPLOSI, timeout=(15, TIMEOUT_SVG),
                                   params={"act": "load", "dir": cartella,
                                           "tableId": table_id})
+
+    def svg_statico(self, cartella, numero, table_id):
+        """SVG della tavola dal file statico; se manca (404) ripiega su
+        act=load (sulla sessione di questo client)."""
+        svg = scarica_svg_statico(self._statico, cartella, numero)
+        if svg is None:
+            log.warning("SVG statico assente (%s): ripiego su act=load",
+                        url_svg_statico(cartella, numero))
+            return self.svg_tavola(cartella, table_id)
+        return svg
 
     def codice_posizione(self, prd_id, tab_id, row_id):
         """Codice ricambio in una posizione del disegno; None se vuota."""
