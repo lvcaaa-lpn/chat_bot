@@ -92,6 +92,24 @@ def posizioni_svg(svg):
     return out
 
 
+def nota_sostituzione(valore):
+    """La colonna "rimpiazzato da" contiene a volte un segnaposto invece di
+    un codice: $NONE, $PHASED OUT, $PHASE OUT, $MORE, $SEE NOTES, $SERIAL,
+    $DISMISSED (anche con '*' al posto di '$', o senza simbolo: 'MORER').
+    Il portale gli attacca in coda la stessa 'R' finale dei codici
+    ('$NONER', '$PHASED OUTR'), quindi qui la si toglie.
+    Restituisce il segnaposto pulito ('NONE', 'PHASED OUT'...) o None se
+    il valore e' un codice vero (o e' vuoto)."""
+    v = (valore or "").strip().upper()
+    if not v:
+        return None
+    if v[0] in "$*":
+        v = v[1:]
+    elif v != "MORER":
+        return None
+    return v[:-1].strip() if v.endswith("R") else v
+
+
 def anagrafica(html):
     """Righe di una pagina dell'anagrafica ricambi.
     Colonne: foto | azienda | codice | descrizione | rimpiazzato da |
@@ -106,12 +124,14 @@ def anagrafica(html):
         if not codice:
             continue
         foto = _RE_FOTO.search(str(tds[0]))
-        dismesso = sostituto.upper().startswith("$DISMISSED")
+        nota = nota_sostituzione(sostituto)
+        dismesso = nota == "DISMISSED"
         out.append({
             "codice": codice,
             "azienda": azienda,
             "descrizione": descr,
-            "sostituito_da": None if (dismesso or not sostituto) else sostituto,
+            "sostituito_da": None if (nota or not sostituto) else sostituto,
+            "nota_sostituzione": nota,
             "dismesso": int(dismesso),
             "qta_minima": _numero(qta),
             "peso": _numero(peso),

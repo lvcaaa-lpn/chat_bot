@@ -51,6 +51,8 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .parser import ordinabile
+
 DEFAULT_PATH = str(Path(__file__).resolve().parent / "carraro.db")
 
 SCHEMA = """
@@ -537,6 +539,37 @@ class Db:
         """Codici che hanno sostituito 'vecchio'."""
         return [r["nuovo"] for r in self.query(
             "SELECT nuovo FROM codici_precedenti WHERE vecchio=?", (vecchio.strip(),))]
+
+    def sostituzione(self, codice):
+        """Dove porta un codice seguendo le sostituzioni fino in fondo.
+
+        - catene: A -> B -> C restituisce C (anche con piu' rami: A -> B e
+          A -> C danno entrambi); i cicli non bloccano.
+        - non ordinabili: il sito usa 00000000 "Non fornibile", 00000001
+          "Non fornibile, vedere modifica", 00000002 "Vedere tavola" e i
+          codici OLD-... (dismessi) come "nuovo codice": NON sono codici da
+          ordinare, finiscono in 'segnaposto' con la loro descrizione
+          (vedi parser.ordinabile).
+
+        Restituisce {'codice', 'attuali': [codici da ordinare], 'segnaposto':
+        [(codice, descrizione)], 'sostituito': bool}. Un codice mai
+        sostituito ha attuali == [codice] e sostituito False."""
+        codice = codice.strip()
+        attuali, segnaposto, visti = [], [], {codice}
+        da_fare = [codice]
+        while da_fare:
+            c = da_fare.pop(0)
+            nuovi = [n for n in self.nuovo_codice(c) if n not in visti]
+            if not nuovi:
+                if not ordinabile(c):
+                    segnaposto.append((c, self.descrizione_codice(c)))
+                elif c not in attuali:
+                    attuali.append(c)
+                continue
+            visti.update(nuovi)
+            da_fare += nuovi
+        return {"codice": codice, "attuali": attuali, "segnaposto": segnaposto,
+                "sostituito": attuali != [codice] or bool(segnaposto)}
 
     def codici_precedenti(self, nuovo):
         return [r["vecchio"] for r in self.query(

@@ -28,9 +28,20 @@ from urllib.parse import urlsplit
 
 from bs4 import BeautifulSoup, NavigableString
 
-NON_FORNIBILE = "00000000"
 BASE = "https://ricambinet.antoniocarraro.it"   # come client.BASE: gli URL delle immagini si salvano completi
 _FRECCIA = re.compile(r"\s*(?:→|->)\s*")
+
+
+def ordinabile(codice):
+    """False per i codici che il sito usa come indicazione, non come ricambio:
+      - 00000000 "Non fornibile", 00000001 "Non fornibile, vedere modifica",
+        00000002 "Vedere tavola" (segnaposto a 8 cifre);
+      - OLD-<codice>: codice dismesso (in anagrafica quasi sempre "Non
+        fornibile"; e' il "nuovo codice" dei pezzi tolti dal listino)."""
+    c = (codice or "").strip()
+    if len(c) == 8 and c.isdigit() and c.startswith("0000000"):
+        return False
+    return not c.upper().startswith("OLD-")
 
 
 def _soup(html):
@@ -349,7 +360,7 @@ def parse_tavola(html):
             "nota": nota,
             "info": _testo(tr.select_one("td.extra")),
             "quantita": _intero(_testo(tr.select_one(".colminqta"))),
-            "fornibile": codice_ric != NON_FORNIBILE,
+            "fornibile": ordinabile(codice_ric),
         })
     return {
         "codice": codice,
@@ -364,8 +375,18 @@ def parse_tavola(html):
 # ----------------------------------------------------------------------
 # Scheda di un codice ricambio
 # ----------------------------------------------------------------------
+def _sembra_codice(c):
+    """Un codice vero ha almeno una cifra e almeno 4 caratteri alfanumerici
+    (6080508, 26702209, OLD-23405044, WCP11411024). Scarta i separatori
+    ("-") e i numeri sparsi che il sito ha in alcune celle ("1", "3")."""
+    return len(re.sub(r"[^0-9A-Za-z]", "", c)) >= 4 and any(ch.isdigit() for ch in c)
+
+
 def _codici_precedenti(testo):
-    return [c.strip() for c in re.split(r"[,;\s]+", testo or "") if c.strip()]
+    """Il sito separa i codici con virgole, spazi o " - "
+    ('22110026, 22110040', '45305984 - 45315100')."""
+    return [c for c in (p.strip() for p in re.split(r"[,;\s]+", testo or ""))
+            if _sembra_codice(c)]
 
 
 def parse_scheda_codice(html):

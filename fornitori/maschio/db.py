@@ -98,7 +98,10 @@ CREATE TABLE IF NOT EXISTS ricambi (
   codice         TEXT PRIMARY KEY,
   azienda        TEXT,                -- FE, MA, UG ... (sigla del portale)
   descrizione    TEXT,                -- italiano; il '>' finale e' del portale
-  sostituito_da  TEXT,
+  sostituito_da  TEXT,                -- solo codici veri
+  nota_sostituzione TEXT,             -- segnaposto del portale al posto del
+                                      -- sostituto: NONE, PHASED OUT, MORE,
+                                      -- SEE NOTES, SERIAL, DISMISSED...
   dismesso       INTEGER,
   qta_minima     REAL,
   peso           REAL,
@@ -136,6 +139,9 @@ class Db:
             for col in ("bloccata_il", "motivo_blocco"):
                 if col not in colonne:
                     self.con.execute(f"ALTER TABLE tavole ADD COLUMN {col} TEXT")
+            colonne = {r[1] for r in self.con.execute("PRAGMA table_info(ricambi)")}
+            if "nota_sostituzione" not in colonne:
+                self.con.execute("ALTER TABLE ricambi ADD COLUMN nota_sostituzione TEXT")
             self.con.commit()
 
     def close(self):
@@ -206,6 +212,15 @@ class Db:
              (linea, categoria, modello), False),
             ("INSERT OR IGNORE INTO release_modello VALUES (?,?,?,?)",
              [(r["id"], linea, categoria, modello) for r in releases], True),
+        ])
+
+    def rimuovi_release(self, ids):
+        """Release sparite dal portale (es. ripubblicate con un id nuovo):
+        via la release, i suoi legami e, a cascata, tavole e posizioni."""
+        ids = [(i,) for i in ids]
+        self._write([
+            ("DELETE FROM release_modello WHERE release=?", ids, True),
+            ("DELETE FROM release WHERE id=?", ids, True),
         ])
 
     # ---------------------------------------------------------- tavole
@@ -280,11 +295,11 @@ class Db:
         ora = _adesso()
         self._write([("""
             INSERT OR REPLACE INTO ricambi
-              (codice, azienda, descrizione, sostituito_da, dismesso,
-               qta_minima, peso, url_foto, aggiornato_il)
-            VALUES (?,?,?,?,?,?,?,?,?)""",
+              (codice, azienda, descrizione, sostituito_da, nota_sostituzione,
+               dismesso, qta_minima, peso, url_foto, aggiornato_il)
+            VALUES (?,?,?,?,?,?,?,?,?,?)""",
             [(r["codice"], r["azienda"], r["descrizione"], r["sostituito_da"],
-              r["dismesso"], r["qta_minima"], r["peso"], r["url_foto"], ora)
+              r.get("nota_sostituzione"), r["dismesso"], r["qta_minima"], r["peso"], r["url_foto"], ora)
              for r in ricambi], True)])
 
     # ---------------------------------------------------------- stato

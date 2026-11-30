@@ -135,6 +135,32 @@ def _tutte_le_pagine(client, **filtri):
     return list({r["id"]: r for r in out}.values())
 
 
+def _rimuovi_release_sparite(db, tutte):
+    """Il portale a volte ripubblica una release con un id nuovo (visto il
+    2026-11-16: 7 release, stesso codice documento e data, id 9996-10002):
+    la nuova entra da sola, la vecchia va tolta, con tavole e posizioni,
+    altrimenti resta un doppione. Freno: se sparirebbe piu' del 5% delle
+    release, l'elenco letto e' probabilmente incompleto e non si tocca nulla."""
+    sito = {r["id"] for r in tutte}
+    nel_db = {r[0] for r in db.query("SELECT id FROM release")}
+    sparite = sorted(nel_db - sito)
+    if not sparite:
+        return
+    if len(sparite) > 0.05 * len(nel_db):
+        log.warning("elenco: %d release non piu' sul portale su %d: troppe, "
+                    "elenco forse incompleto, non rimuovo nulla", len(sparite), len(nel_db))
+        tqdm.write(f"! {len(sparite)} release non piu' sul portale: troppe, "
+                   "non le rimuovo (vedi log)")
+        return
+    for r in db.query(f"SELECT id, descrizione, codice_doc, data FROM release "
+                      f"WHERE id IN ({','.join('?' * len(sparite))})", sparite):
+        log.info("elenco: release %s (%s %s %s) non piu' sul portale: rimossa",
+                 *tuple(r))
+    db.rimuovi_release(sparite)
+    tqdm.write(f"Elenco: {len(sparite)} release non piu' sul portale rimosse "
+               f"(id {', '.join(map(str, sparite))})")
+
+
 def fase_elenco(client, db, aggiorna=False):
     if db.fatto("elenco") and not aggiorna:
         tqdm.write("Elenco: gia' fatto (usa --aggiorna-elenco per rileggerlo)")
@@ -142,6 +168,7 @@ def fase_elenco(client, db, aggiorna=False):
     tutte = _tutte_le_pagine(client)
     db.salva_release(tutte)
     tqdm.write(f"Elenco: {len(tutte)} release in totale")
+    _rimuovi_release_sparite(db, tutte)
 
     vuoti = dict(showAll=1, documentCode="", serialNumber="", partNumber="")
     linee = parser.lista_json(client.esplosi("lines", **vuoti))
@@ -234,6 +261,14 @@ def _scarica_tavola(client, ex, t, svg_futuro):
         t1 = time.time()
         svg = client.svg_tavola(t["cartella"], t["id"])
         t_svg = time.time() - t1
+    if "<svg" not in (svg or "")[:5000].lower():
+        # risposta vuota o pagina d'errore: NON e' una tavola senza posizioni.
+        # Il 2026-11-13, col portale in difficolta', 602 tavole sono finite
+        # salvate con 0 posizioni proprio cosi'. Errore: la tavola resta da
+        # scaricare e si riprova al prossimo avvio (gestito da _Lavoro.errore,
+        # che dopo troppi errori di fila ferma tutto).
+        raise MaschioNonRaggiungibile(f"tavola {t['id']}: risposta senza SVG "
+                           f"({len(svg or '')} byte)")
     attesa_svg = time.time() - t0
     posizioni = parser.posizioni_svg(svg)
     futuri = [ex.submit(client.codice_posizione, p[0], p[1], p[2]) for p in posizioni]

@@ -377,10 +377,13 @@ class MaschioClient:
         return svg
 
     def codice_posizione(self, prd_id, tab_id, row_id):
-        """Codice ricambio in una posizione del disegno; None se vuota."""
+        """Codice ricambio in una posizione del disegno; None se vuota.
+        In maiuscolo: alcune tavole hanno codici scritti in minuscolo
+        (b0C000497R) che in anagrafica sono maiuscoli (B0C000497R); in
+        anagrafica non esistono codici con minuscole (verificato 2026-11-16)."""
         t = self.esplosi("getPartNumber", prdID=prd_id, tabID=tab_id,
                          rowID=row_id).strip()
-        return None if (not t or t == "_EMPTY") else t
+        return None if (not t or t == "_EMPTY") else t.upper()
 
     # --------------------------------------------------------- anagrafica
     def anagrafica_cerca(self, prefisso, linea="0", sostituiti=True):

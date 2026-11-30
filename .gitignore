@@ -66,3 +66,7 @@ dati/foto_ricerca_sdf_*.json
 dati/sdf_confronto_sito.json
 dati/sdf_verifica_completezza.json
 dati/debug_*.html
+
+fornitori/carraro/carraro*.db
+dati/carraro_tavole_non_scaricabili.*
+dati/maschio_tavole_da_riscaricare.csv
